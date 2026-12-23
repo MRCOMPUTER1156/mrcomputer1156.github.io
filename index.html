@@ -7,7 +7,7 @@
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
   body { display: flex; align-items: center; justify-content: center; }
-  canvas { display: block; touch-action: none; }
+  canvas { display: block; touch-action: none; outline: none; }
 
   /* ---------- PAUSA ---------- */
   [hidden] { display: none !important; }
@@ -1049,13 +1049,6 @@ function showerFrame(cols, rows, now, iris) {
         paintCell(x, y - d * 2 / half, [150, 195, 240], 0.75 - d * 0.17, d ? "|" : "'");
     }
   }
-  const wet = smooth(t / 2) * (1 - smooth((t - RAIN_TIME - 1) / 5));
-  if (wet > 0) for (let k = 0; k < 26; k++) {
-    const x = noise(k, 59) * 1.6 - 0.8;
-    const y = -0.4 + 0.8 * ((noise(k, 61) + t * (0.03 + 0.07 * noise(k, 67))) % 1);
-    paintCell(x, y, [190, 220, 255], 0.6 * wet, "o");
-    paintCell(x, y - 2 / half, [120, 160, 200], 0.35 * wet, ":");
-  }
 
   if (j < 0) return frame;   // hasta acá, el audio todavía no terminó
 
@@ -1197,6 +1190,8 @@ function layout() {                   // calcula cuántas letras entran
   shown = []; dirty = false;
 }
 function paint(frame) {               // redibuja solo lo que cambió
+  // los bordes de cada letra caen en píxeles enteros: así no quedan restos del dibujo anterior
+  const ratio = ctx.getTransform().a, snap = v => Math.round(v * ratio) / ratio;
   for (let j = 0; j < rows; j++)
     for (let i = 0; i < cols; i++) {
       const [ch, fg, bg] = frame[j][i], k = j * cols + i;
@@ -1205,8 +1200,11 @@ function paint(frame) {               // redibuja solo lo que cambió
       shown[k] = key;
       const x = i * cellW, y = j * cellH;
       ctx.fillStyle = `rgb(${bg})`;
-      ctx.fillRect(x, y, cellW + 0.6, cellH + 0.6);
+      const left = snap(x), top = snap(y), wide = snap(x + cellW) - left, tall = snap(y + cellH) - top;
+      ctx.save(); ctx.beginPath(); ctx.rect(left, top, wide, tall); ctx.clip();
+      ctx.fillRect(left, top, wide, tall);
       if (ch !== " ") { ctx.fillStyle = `rgb(${fg})`; ctx.fillText(ch, x + cellW / 2, y + cellH / 2); }
+      ctx.restore();
     }
 }
 
@@ -1336,5 +1334,4 @@ loop();
 </script>
 </body>
 </html>
-</body>
 </html>
