@@ -1,0 +1,976 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eye Simulator</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="pantalla" tabindex="0" aria-label="Eye Simulator. Tocá INICIAR o apretá Enter."></canvas>
+<script>
+"use strict";
+// ===================== CONFIGURACIÓN (tocá acá) =====================
+const MAX_COLS = 150;                 // ancho máximo del dibujo, en letras
+const BLINK_EVERY = [2.2, 6.0];       // cada cuánto parpadea (segundos)
+const TEAR_AFTER_BLINKS = 4;          // llora después de tantos parpadeos
+const CLICKS_TO_HORROR = 12;          // clics seguidos para el susto
+const CLICK_PAUSE = 3.0;
+// Guion del susto (segundos)
+const SEARCH_AT = 3.0, NEEDLE_AT = 8.0, HOLD_AT = 16.0, STAB = 18.6, PULL_AT = 23.0,
+      BLACK_AT = 31.0, HORROR_TIME = 33.0;
+const NEEDLE_STEPS = [[8.0, 2.4, 0.78], [11.4, 1.3, 0.52], [13.3, 1.0, 0.33], [14.9, 1.1, 0.13]];
+const COLORS = {                      // [borde, centro] del iris (tecla C)
+  azul: [[26, 68, 138], [140, 170, 176]], verde: [[55, 130, 80], [200, 185, 75]],
+  marron: [[115, 62, 28], [205, 135, 50]], gris: [[90, 112, 130], [190, 200, 200]]
+};
+// Forma del ojo
+const EYE_W = 0.76, UPPER_H = 0.30, LOWER_H = 0.21, IRIS_R = 0.255, PUPIL_R = 0.098,
+      LASHES = 24, LASH_LEN = 0.150;
+const SKIN = [170, 122, 108], OJERA = [98, 66, 112], SCLERA = [198, 190, 188], BLACK = [0, 0, 0];
+const BLANK = [" ", BLACK, BLACK];
+const TAU = Math.PI * 2;
+
+// ===================== CUENTAS DE APOYO =====================
+let SAD = 0;                          // expresión del ojo
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = t => { t = clamp(t); return t * t * (3 - 2 * t); };
+const chan = v => v > 255 ? 255 : v < 0 ? 0 : (v | 0) & ~3;
+const shade = (c, k) => [chan(c[0] * k), chan(c[1] * k), chan(c[2] * k)];
+const mix = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+function noise(i, j) {                // ruido fijo: la textura no titila
+  const v = Math.sin(i * 127.1 + j * 311.7) * 43758.5453;
+  return v - Math.floor(v);
+}
+function softNoise(x, y) {            // manchas redondeadas
+  const i = Math.floor(x), j = Math.floor(y), u = smooth(x - i), v = smooth(y - j);
+  return lerp(lerp(noise(i, j), noise(i + 1, j), u), lerp(noise(i, j + 1), noise(i + 1, j + 1), u), v);
+}
+function seeded(seed) {               // azar repetible
+  return function () {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const between = (rng, a, b) => a + (b - a) * rng();
+const cell = (ch, color, k) => [ch, color, shade(color, k)];
+function strokeChar(dx, dy) {
+  let a = (Math.atan2(-dy, dx) * 180 / Math.PI + 360) % 180;
+  if (a < 28 || a > 152) return "-";
+  if (a < 72) return "/";
+  if (a < 108) return "|";
+  return "\\";
+}
+
+// ===================== DIBUJO DEL OJO =====================
+function lids(x, c, gy) {             // párpados. c: 0 abierto, 1 cerrado
+  const s = (x + EYE_W) / (2 * EYE_W);
+  if (s < 0 || s > 1) return null;
+  const base = lerp(0.045, -0.035, s);
+  const su = Math.pow(Math.max(0, Math.sin(Math.PI * Math.pow(s, 0.85))), 0.85);
+  const sl = Math.pow(Math.max(0, Math.sin(Math.PI * Math.pow(s, 1.15))), 0.95);
+  const closed = base + LOWER_H * 0.55 * sl;
+  let up = lerp(base - UPPER_H * su + gy * 0.5 * su, closed, c);
+  let lo = lerp(base + LOWER_H * sl + gy * 0.15 * sl, closed, c);
+  if (SAD) {
+    const droop = UPPER_H * (0.08 + 0.46 * s) - 0.05 * Math.exp(-(((s - 0.25) / 0.14) ** 2));
+    up += SAD * droop * su * (1 - c);
+    lo -= SAD * 0.058 * sl * (1 - c);
+  }
+  return [s, up, lo, su, sl, base];
+}
+const browShift = t => SAD * (-0.085 * Math.exp(-(((t - 0.14) / 0.24) ** 2)) + 0.05 * t);
+const browCenter = t => -0.47 - 0.085 * Math.sin(Math.PI * Math.pow(t, 0.8)) + 0.035 * t + browShift(t);
+
+function brow(x, y, c, n) {
+  const t = (x + 0.82) / 1.68;
+  if (t < 0 || t > 1) return null;
+  const thick = 0.056 * (1 - 0.72 * t) + 0.012;
+  const d = Math.abs(y - browCenter(t) - 0.018 * c) / thick;
+  if (d > 1 || n < d * 0.7 - 0.1) return null;
+  return [",;:/"[Math.floor(n * 997) % 4], shade([90, 60, 42], 0.9 + 0.3 * n), shade(SKIN, 0.3)];
+}
+
+function skin(x, y, L, c, gx, n) {
+  const fade = smooth((1.10 - Math.hypot(x / 0.99, (y + 0.07) / 0.68)) / 0.62);
+  if (fade < 0.04) return BLANK;
+  const hair = brow(x, y, c, n);
+  if (hair && fade > 0.15) return hair;
+  let light = 0.66 - 0.20 * x + (n - 0.5) * 0.24, tint = SKIN, ch = null;
+  light -= 0.22 * Math.max(0, 1 - Math.hypot((x + 0.72) / 0.3, (y + 0.2) / 0.25));
+  if (L) {
+    const [s, up, lo, su, sl, base] = L, crease = base - UPPER_H * su - 0.085 + 0.07 * c;
+    if (crease < y && y < up) {
+      const dome = 1 - ((x - gx * 0.6) / 0.52) ** 2 - ((y - up + 0.11) / 0.14) ** 2;
+      light += 0.26 * Math.max(0, dome) - 0.08;
+    }
+    if (Math.abs(y - crease) < 0.026 && s > 0.06 && s < 0.96) { light *= 0.56; ch = su > 0.75 ? "=" : "-"; }
+    else if (y - lo >= 0 && y - lo < 0.043 && c < 0.85) { tint = [214, 140, 128]; light += 0.04; ch = "-"; }
+    else if (Math.abs(y - (lo + 0.095 * sl + 0.02)) < 0.022 && s > 0.12 && s < 0.85) { light *= 0.72; ch = "~"; }
+  }
+  const bag = Math.exp(-(((y - 0.335 + 0.22 * (x + 0.05) ** 2) / 0.062) ** 2) - ((x + 0.14) / 0.5) ** 4);
+  tint = mix(tint, OJERA, 0.4 * bag);
+  light *= 1 - 0.13 * bag;
+  if (ch === null && x > 0.79 && x < 0.94)
+    for (const slope of [-0.42, 0.04, 0.46])
+      if (Math.abs(y + 0.035 - slope * (x - 0.76) - 0.008 * Math.sin(x * 70)) < 0.009) {
+        light *= 0.68; ch = strokeChar(1, slope);
+      }
+  if (ch === null && Math.abs(y - 0.375 + 0.3 * (x + 0.1) ** 2) < 0.008 && x > -0.55 && x < 0.3 && n > 0.3) {
+    light *= 0.8; ch = "-";
+  }
+  if (SAD > 0) {
+    tint = mix(tint, [172, 62, 62], 0.42 * SAD * Math.exp(-(((x + 0.1) / 0.8) ** 2) - ((y - 0.02) / 0.27) ** 2));
+    const lines = [];
+    if (y > -0.53 && y < -0.24) lines.push([x + 0.84 - 0.30 * (y + 0.38), "\\"], [x + 0.93 - 0.18 * (y + 0.38), "|"]);
+    if (x > -0.82 && x < -0.56 && y > 0.08 && y < 0.36) lines.push([(y - 0.08) - 1.15 * (x + 0.82), "\\"]);
+    if (x > -0.5 && x < 0.6) lines.push([y - 0.285 + 0.25 * (x + 0.05) ** 2, "~"]);
+    for (const [d, mark] of lines) {
+      if (Math.abs(d) < 0.012) { light *= 1 - 0.5 * SAD; ch = mark; }
+      else if (Math.abs(d - 0.024) < 0.012) light *= 1 + 0.18 * SAD;
+    }
+  }
+  if (ch === null && n > 0.965) { light *= 0.7; ch = "o"; }
+  if (ch === null) {
+    const ramp = " ..,,::;;";
+    ch = ramp[Math.floor(clamp(light + (n - 0.5) * 0.3) * (ramp.length - 1))];
+  }
+  return cell(ch, shade(tint, light * fade), 0.70);
+}
+
+function veins(cols, rows) {          // árbol de venas
+  const rng = seeded(11), found = new Map(), half = cols / 2, step = 1 / half;
+  function walk(x, y, angle, length, w) {
+    while (length > 0 && Math.hypot(x, y + 0.035) > 0.21) {
+      const home = Math.atan2(-0.035 - y, -x);
+      angle += (((home - angle + Math.PI) % TAU + TAU) % TAU - Math.PI) * 0.10;
+      angle += between(rng, -0.5, 0.5);
+      const dx = Math.cos(angle) * step, dy = Math.sin(angle) * step;
+      x += dx; y += dy; length -= step;
+      const key = Math.floor(x * half + half) + "," + Math.floor(y * half / 2 + rows / 2);
+      if (!found.has(key) || w > found.get(key)[1]) found.set(key, [strokeChar(dx, dy), w]);
+      if (w > 0.4 && rng() < 0.09)
+        walk(x, y, angle + (rng() < 0.5 ? -1 : 1) * between(rng, 0.6, 1.2), length * 0.65, w * 0.65);
+    }
+  }
+  for (const side of [-1, 1])
+    for (let k = 0; k < 8; k++)
+      walk(side * 0.70, between(rng, -0.13, 0.11), side > 0 ? Math.PI : 0, between(rng, 0.22, 0.55), 1);
+  return found;
+}
+
+function irisCell(dx, dy, pr, iris, light0) {
+  const d = Math.hypot(dx, dy), a = Math.atan2(dy, dx), k = (d - pr) / (IRIS_R - pr);
+  const fib = 0.6 * Math.sin(a * 39 + 2.8 * Math.sin(a * 9 + d * 34)) + 0.4 * Math.sin(a * 71 - d * 62 + 2);
+  let color = mix(iris[1], iris[0], smooth((k - 0.12 + 0.12 * Math.sin(a * 11)) / 0.55));
+  let light = 0.86 + 0.34 * fib + 0.5 * Math.max(0, (dx * 0.4 + dy * 0.9) / IRIS_R), ch;
+  if (k > 0.80) { light *= 0.48; ch = k < 0.93 ? "#" : "%"; }
+  else if (k < 0.09) { light *= 0.6; ch = "%"; }
+  else if (fib > 0.25) ch = strokeChar(dx, dy);
+  else ch = fib > -0.1 ? "*" : fib > -0.45 ? "+" : ":";
+  if (Math.abs(k - 0.32 - 0.05 * Math.sin(a * 17)) < 0.045) { light *= 1.35; ch = "&"; }
+  else if (k > 0.42 && k < 0.74 && noise(Math.trunc(a * 13), Math.trunc(k * 7)) > 0.85) { light *= 0.55; ch = "o"; }
+  if (k > 0.60 && k < 0.80 && Math.sin(k * 70 + 1.5 * Math.sin(a * 5)) > 0.8) { light *= 0.6; ch = "~"; }
+  else if (k < 0.40 && noise(Math.trunc(a * 24), Math.trunc(k * 18)) > 0.78) { color = [178, 118, 44]; ch = "$"; }
+  return cell(ch, shade(color, light * light0), 0.42);
+}
+
+function eyeball(x, y, L, gx, gy, pr, iris, n, vein) {
+  const [s, up, lo] = L, shadow = 0.36 + 0.64 * smooth((y - up) / 0.16);
+  const dx = x - gx, dy = y - (-0.035 + gy), d = Math.hypot(dx, dy), a = Math.atan2(dy, dx);
+  if (d < pr * (1 + 0.05 * Math.sin(a * 23) * Math.sin(a * 9))) return ["@", [32, 28, 40], [4, 0, 8]];
+  if (d < IRIS_R) return irisCell(dx, dy, pr, iris, shadow);
+  let light = (1 - 0.52 * Math.pow(Math.abs(x) / EYE_W, 2.4)) * shadow;
+  if (d < IRIS_R + 0.022) light *= 0.76;
+  let color = mix(SCLERA, [164, 80, 84], clamp((Math.abs(x) / EYE_W - 0.3) * 0.9));
+  let ch = n > 0.7 ? ":" : n > 0.2 ? "." : "'";
+  if (s < 0.09) { color = [214, 112, 116]; ch = "o%&"[Math.floor(n * 3)]; light = 0.65 + 0.35 * n; }
+  else if (lo - y < 0.036) { if (n > 0.9) { color = [255, 250, 250]; ch = "*"; } else { color = [180, 124, 120]; ch = "_"; } }
+  else if (vein) {
+    const main = vein[1] > 0.8, back = mix(color, [140, 24, 32], main ? 0.55 : 0.22);
+    return [vein[0], shade(main ? [108, 4, 14] : [150, 34, 42], 0.45 + 0.7 * light), shade(back, light * 0.62)];
+  }
+  return cell(ch, shade(color, light), 0.62);
+}
+
+const CACHE = new Map(), FRAMES = new Map();
+function render(cols, rows, c, gx, gy, pr, iris) {
+  const half = cols / 2;
+  c = Math.round(c * 24) / 24; pr = Math.round(pr / 0.004) * 0.004;
+  gx = Math.round(gx * half) / half; gy = Math.round(gy * half / 2) * 2 / half;
+  const key = cols + "," + rows + "," + SAD;
+  if (!CACHE.has(key)) {
+    if (CACHE.size > 16) CACHE.clear();
+    CACHE.set(key, { fixed: new Map(), vessels: veins(cols, rows) });
+  }
+  const { fixed, vessels } = CACHE.get(key);
+  const state = [key, c, gx, gy, pr, iris].join("|");
+  if (FRAMES.has(state)) return FRAMES.get(state);
+  const vx = Math.round(gx * half * 0.6), vy = Math.round(gy * half * 0.3);
+  const geo = [];
+  for (let i = 0; i < cols; i++) geo.push(lids((i + 0.5 - half) / half, c, gy));
+  const frame = [];
+  for (let j = 0; j < rows; j++) {
+    const y = (j + 0.5 - rows / 2) * 2 / half, line = [];
+    for (let i = 0; i < cols; i++) {
+      const x = (i + 0.5 - half) / half, L = geo[i], n = noise(i, j);
+      if (L && L[1] < y && y < L[2]) {
+        line.push(eyeball(x, y, L, gx, gy, pr, iris, n, vessels.get((i - vx) + "," + (j - vy))));
+      } else {
+        const still = Math.abs(x) > EYE_W + 0.02 || y < -0.43 || y > 0.37;
+        const k = still ? i + "," + j : i + "," + j + "," + c;
+        if (!fixed.has(k)) fixed.set(k, skin(x, y, L, still ? 0 : c, 0, n));
+        line.push(fixed.get(k));
+      }
+    }
+    frame.push(line);
+  }
+  // brillo de la córnea
+  const sx = gx * 0.75 - 0.072, sy = gy * 0.7 - 0.108;
+  for (let j = 0; j < rows; j++) {
+    const v = (j + 0.5 - rows / 2) * 2 / half - sy;
+    if (Math.abs(v) > 0.05) continue;
+    for (let i = 0; i < cols; i++) {
+      const L = geo[i], u = (i + 0.5 - half) / half - sx;
+      if (Math.abs(u) > 0.05 || !L || !(L[1] < v + sy && v + sy < L[2])) continue;
+      const g = Math.exp(-Math.pow((u / 0.022) ** 2 + (v / 0.020) ** 2, 1.5));
+      if (g > 0.08) {
+        const [ch, fg, bg] = frame[j][i];
+        frame[j][i] = [g > 0.75 ? "@" : ch, shade(mix(fg, [255, 255, 255], g), 1), shade(mix(bg, [185, 208, 235], g * 0.85), 1)];
+      }
+    }
+  }
+  const plot = (col, row, ch, color, dim) => {
+    if (col >= 0 && col < cols && row >= 0 && row < rows)
+      frame[row][col] = [ch, shade(color, 1), shade(frame[row][col][2], dim)];
+  };
+  const toCell = (x, y) => [Math.floor(x * half + half), Math.floor(y * half / 2 + rows / 2)];
+  for (let i = 0; i < cols; i++) {                     // borde del párpado
+    const L = geo[i];
+    if (!L) continue;
+    const prev = geo[Math.max(i - 1, 0)] || L, next = geo[Math.min(i + 1, cols - 1)] || L;
+    const slope = (next[1] - prev[1]) * half / 4;
+    const row = Math.round(L[1] * half / 2 + rows / 2 - 0.5);
+    plot(i, row, slope < -0.32 ? "/" : slope > 0.32 ? "\\" : (L[0] > 0.15 && L[0] < 0.88 ? "#" : "="), [112, 72, 58], 0.28);
+  }
+  const root = [226, 180, 158], mid = [182, 138, 120], tip = [128, 94, 84];
+  function strand(x0, y0, lean, down, size, thick) {   // una pestaña curva
+    const p1x = x0 + lean * size * 0.35, p1y = y0 + down * size * 0.12;
+    const p2x = x0 + lean * size * 0.80, p2y = y0 + down * size * 0.58;
+    const p3x = x0 + lean * size * 0.95, p3y = y0 + down * size * 1.12;
+    const steps = Math.max(10, Math.floor(size * half * 2.5));
+    let last = "";
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps, u = 1 - t, a = u * u * u, b = 3 * u * u * t, q = 3 * u * t * t, e = t * t * t;
+      const spot = toCell(a * x0 + b * p1x + q * p2x + e * p3x, a * y0 + b * p1y + q * p2y + e * p3y);
+      if (spot.join() === last) continue;
+      last = spot.join();
+      const ch = strokeChar(u * u * (p1x - x0) + 2 * u * t * (p2x - p1x) + t * t * (p3x - p2x),
+                            u * u * (p1y - y0) + 2 * u * t * (p2y - p1y) + t * t * (p3y - p2y));
+      if (t < 0.38) {
+        plot(spot[0], spot[1], ch, root, 0.30);
+        if (thick && t < 0.12) plot(spot[0] + 1, spot[1], ch, root, 0.30);
+      } else if (t < 0.74) plot(spot[0], spot[1], ch, thick ? mid : tip, 0.55);
+      else plot(spot[0], spot[1], ch, tip, 0.75);
+    }
+  }
+  const gap = 1.8 * EYE_W / LASHES;
+  for (let k = 0; k < LASHES; k++) {                   // pestañas de arriba
+    const s = 0.07 + 0.90 * (k + (noise(k, 7) - 0.5) * 0.5) / (LASHES - 1);
+    const L = lids(lerp(-EYE_W, EYE_W, s), c, gy);
+    if (!L) continue;
+    const size = LASH_LEN * (0.5 + 0.6 * Math.sin(Math.PI * Math.pow(Math.min(s, 1), 1.3))) * (0.78 + 0.44 * noise(k, 13));
+    const lean = (s - 0.40) * 2.6 + (noise(k, 17) - 0.5) * 0.2 + (1 - k % 3) * gap * 0.65 / size;
+    strand(lerp(-EYE_W, EYE_W, s), L[1] - 0.006, lean, lerp(-1.0, 0.8, smooth(c)), size, s > 0.2 && s < 0.92);
+  }
+  for (let k = 0; k < cols * 3; k++) {                 // ceja
+    const t = noise(k, 3), x = -0.82 + 1.68 * t;
+    const y = browCenter(t) + (noise(k, 5) - 0.5) * 1.5 * (0.056 * (1 - 0.72 * t) + 0.012);
+    const dx = 0.028 + 0.025 * noise(k, 9), dy = lerp(-0.055, 0.022, smooth(t * 1.4));
+    const color = shade([112, 80, 62], 0.4 + 0.9 * noise(k, 11));
+    for (let s = 0; s < 5; s++) {
+      const p = toCell(x + dx * s / 4, y + dy * s / 4);
+      plot(p[0], p[1], strokeChar(dx, dy), color, 0.9);
+    }
+  }
+  if (c < 0.9)                                         // pestañas de abajo
+    for (let k = 0; k < 24; k++) {
+      const s = 0.17 + 0.76 * (k + (noise(k, 19) - 0.5) * 0.6) / 23, x0 = lerp(-EYE_W, EYE_W, s);
+      const size = LASH_LEN * 0.45 * (0.6 + 0.8 * noise(k, 23));
+      strand(x0, lids(x0, c, gy)[2] + 0.036, (s - 0.45) * 1.6 + (0.5 - k % 2) * 0.4, 0.9, size, false);
+    }
+  if (FRAMES.size > 120) FRAMES.clear();
+  FRAMES.set(state, frame);
+  return frame;
+}
+
+// ===================== PARPADEO Y MIRADA =====================
+let mouse = null, lastMouse = -99;
+class Life {
+  constructor(now) {
+    this.blinks = 0; this.sad = 0; this.nextBlink = now + 1.8; this.start = null;
+    this.times = [0.15, 0.10, 0.30]; this.double = false; this.repeating = false;
+    this.pos = [0, 0]; this.dst = [0, 0]; this.last = now; this.nextGaze = now + 1.2; this.dilate = 0;
+  }
+  blink(now, repeat = false) {
+    if (this.start !== null) return;
+    this.blinks++;
+    const slow = !repeat && Math.random() < 0.08 ? 2.6 : 1;
+    const j = between(Math.random, 0.85, 1.2) * slow;
+    this.times = [0.15 * j, 0.10 * j, 0.30 * j];
+    this.double = !repeat && Math.random() < 0.15;
+    this.repeating = repeat;
+    this.start = now;
+  }
+  force(now, ...times) { this.start = now; this.times = times; this.double = false; this.repeating = true; }
+  update(now) {
+    if (now >= this.nextBlink && this.start === null) this.blink(now, this.double);
+    let c = 0;
+    if (this.start !== null) {
+      const e = now - this.start, [close, hold, open] = this.times;
+      if (e < close) c = smooth(e / close);
+      else if (e < close + hold) { c = 1; this.dilate = 0.014; }
+      else if (e < close + hold + open) c = 1 - smooth(Math.pow((e - close - hold) / open, 0.75));
+      else {
+        this.start = null;
+        this.nextBlink = now + (this.double && !this.repeating ? 0.12 : between(Math.random, ...BLINK_EVERY));
+      }
+    }
+    if (mouse && now - lastMouse < 4) this.dst = [mouse[0] * 0.30, mouse[1] * 0.085];
+    else if (now >= this.nextGaze) {
+      this.dst = [between(Math.random, -0.30, 0.30), between(Math.random, -0.085, 0.085)];
+      this.nextGaze = now + between(Math.random, 0.9, 3.2);
+    }
+    const ease = 1 - Math.exp(-(now - this.last) / 0.07);
+    this.last = now;
+    const aim = [this.dst[0] * (1 - 0.6 * this.sad), this.dst[1] * (1 - this.sad) + 0.07 * this.sad];
+    this.pos = [lerp(this.pos[0], aim[0], ease), lerp(this.pos[1], aim[1], ease)];
+    this.dilate *= 0.987;
+    return [c, this.pos[0], this.pos[1],
+            PUPIL_R + 0.007 * Math.sin(now * 1.3) + 0.004 * Math.sin(now * 3.1) + this.dilate];
+  }
+}
+
+// ===================== LÁGRIMA =====================
+const TEAR_TIME = 21.0;
+const DROPS = [[4.8, 0.05, 1.15], [8.6, 0.08, 0.95], [11.8, 0.40, 1.0]];
+const CRY_BLINKS = [[1.2, .25, .12, .45], [3.0, .28, .2, .5], [4.4, .25, .9, .65], [7.6, .15, .1, .3],
+  [10.0, .3, 1.0, .7], [13.0, .2, .15, .4], [15.2, .3, .5, .7], [18.2, .2, .1, .4]];
+const TEAR_PATH = [[0, 0], [0.7, 0.04], [1.4, 0.20], [2.2, 0.24], [2.8, 0.48], [3.5, 0.53], [4.6, 0.85], [5.6, 1.08]];
+const PATH_END = TEAR_PATH[TEAR_PATH.length - 1];
+
+function tearPosition(t, s) {
+  let part = PATH_END[1];
+  for (let k = 0; k + 1 < TEAR_PATH.length; k++) {
+    const [t0, a] = TEAR_PATH[k], [t1, b] = TEAR_PATH[k + 1];
+    if (t < t1) { part = lerp(a, b, smooth((t - t0) / (t1 - t0))); break; }
+  }
+  const x0 = lerp(-EYE_W, EYE_W, s), y0 = lids(x0, 0, 0)[2] + 0.025, drift = s < 0.2 ? 0.09 : -0.06;
+  return [x0 + drift * part + 0.018 * Math.sin(part * 11) + 0.006 * Math.sin(part * 37), y0 + (0.64 - y0) * part, part];
+}
+
+function drawTear(source, t, c, gx, gy) {
+  const frame = source.map(l => l.slice()), rows = frame.length, cols = frame[0].length, half = cols / 2;
+  const level = smooth(t / 3) * (1 - smooth((t - 16) / 5));
+  const white = [235, 245, 255], water = [135, 160, 188];
+  const wet = (i, j, ch, kf, kb, fgTo = white, bgTo = water) => {
+    if (i >= 0 && i < cols && j >= 0 && j < rows) {
+      const [old, fg, bg] = frame[j][i];
+      frame[j][i] = [ch || old, shade(mix(fg, fgTo, kf), 1), shade(mix(bg, bgTo, kb), 1)];
+    }
+  };
+  for (let i = 0; i < cols; i++) {
+    const x = (i + 0.5 - half) / half, L = lids(x, c, gy);
+    if (!L) continue;
+    const lake = Math.exp(-(((x + 0.64) / 0.11) ** 2));
+    const end = Math.min(rows, Math.floor(L[2] * half / 2 + rows / 2) + 1);
+    for (let j = Math.max(0, Math.floor(L[1] * half / 2 + rows / 2)); j < end; j++) {
+      const y = (j + 0.5 - rows / 2) * 2 / half;
+      if (!(L[1] < y && y < L[2])) continue;
+      if (Math.abs(x - gx) > IRIS_R + 0.02) wet(i, j, null, 0.18 * level, 0.26 * level, [150, 16, 28], [140, 30, 38]);
+      const depth = L[2] - y, deep = level * (0.048 + 0.09 * lake);
+      if (depth < deep) {
+        const glint = Math.sin(t * 4 + i * 0.8 + noise(i, j) * 6) > 0.75;
+        wet(i, j, glint ? "*" : depth > deep * 0.6 ? "~" : null, glint ? 0.9 : 0.3 * level, (0.38 + 0.2 * lake) * level);
+      }
+    }
+  }
+  for (const [start, s, scale] of DROPS) {
+    const fall = t - start;
+    if (fall < -1.2) continue;
+    const trail = new Map();
+    for (let k = 0; k < Math.min(fall, PATH_END[0]); k += 0.025) {
+      const [x, y] = tearPosition(k, s), key = Math.floor(x * half + half) + "," + Math.floor(y * half / 2 + rows / 2);
+      if (!trail.has(key)) trail.set(key, k);
+    }
+    for (const [key, when] of trail) {
+      const [i, j] = key.split(",").map(Number);
+      const damp = clamp(1 - (fall - when) / 12) * (1 - smooth((t - 17) / 4));
+      wet(i, j, noise(i, j) > 0.75 ? "'" : ":", 0.62 * damp, 0.45 * damp);
+      wet(i + 1, j, noise(i, j) < 0.25 ? "|" : null, 0.30 * damp, 0.24 * damp);
+    }
+    if (fall > PATH_END[0]) continue;
+    const [px, py, part] = tearPosition(Math.max(fall, 0), s);
+    const size = scale * smooth((fall + 1.2) / 1.2) * (1 - 0.22 * Math.min(part, 1));
+    const rx = 0.052 * size, ry = 0.076 * size;
+    for (let j = 0; j < rows; j++) {
+      const v = ((j + 0.5 - rows / 2) * 2 / half - py) / Math.max(ry, 0.001);
+      if (!(v > -1.8 && v < 1.8)) continue;
+      const end = Math.floor((px + rx * 2) * half + half) + 1;
+      for (let i = Math.floor((px - rx * 2) * half + half); i < end; i++) {
+        const u = ((i + 0.5 - half) / half - px) / Math.max(rx, 0.001);
+        const width = v >= 0 ? 1 : 1 + v / 1.8;
+        const d = Math.hypot(u / Math.max(width, 0.15), v >= 0 ? v : v / 1.8);
+        if (d > 1) { if (d < 1.45 && v > 0.2) wet(i, j, null, 0.5, 0.55, BLACK, BLACK); continue; }
+        if (Math.hypot(u + 0.35, v + 0.1) < 0.34) wet(i, j, "@", 1, 0.95, white, white);
+        else if (d > 0.66) wet(i, j, v > 0.6 ? "_" : u < 0 ? "(" : ")", 0.85, 0.50);
+        else wet(i, j, null, 0.4, 0.28 + 0.5 * Math.max(0, v));
+      }
+    }
+  }
+  return frame;
+}
+
+class Tear {
+  constructor() { this.start = null; this.since = 0; this.queue = []; }
+  begin(now) { if (this.start === null) { this.start = now; this.queue = CRY_BLINKS.slice(); } }
+  update(now, life) {
+    if (this.start === null && life.start === null && life.blinks - this.since >= TEAR_AFTER_BLINKS) this.begin(now);
+    if (this.start === null) return null;
+    const t = now - this.start;
+    if (t > TEAR_TIME) {
+      this.start = null; this.since = life.blinks; SAD = life.sad = 0; life.nextBlink = now + 2;
+      return null;
+    }
+    const sad = smooth(t / 3.5) * (1 - smooth((t - 16) / 5));
+    const sob = sad > 0.8 && Math.sin(t * 2.3) > 0.55 && Math.sin(t * 34) > 0 ? 1 : 0;
+    SAD = Math.round((sad - 0.09 * sob) * 12) / 12;
+    life.sad = sad; life.nextBlink = now + 9;
+    if (this.queue.length && t >= this.queue[0][0]) life.force(now, ...this.queue.shift().slice(1));
+    return t;
+  }
+}
+
+// ===================== ESCENA DEL SUSTO =====================
+function tintCell(item, color, amount, ch) {
+  const [old, fg, bg] = item;
+  return [ch || old, shade(mix(fg, color, amount * 0.85), 1), shade(mix(bg, color, amount), 1)];
+}
+function needleDistance(t) {
+  let dist = 1.45;
+  for (const [start, length, goal] of NEEDLE_STEPS)
+    if (t > start) dist = lerp(dist, goal, smooth((t - start) / length));
+  if (t > STAB - 0.14) dist = lerp(dist, -0.05, clamp((t - STAB + 0.14) / 0.14));
+  if (t > STAB + 0.9) dist -= 0.05 * smooth((t - STAB - 0.9) / 2.5);
+  if (t > PULL_AT) dist = lerp(dist, 1.6, clamp((t - PULL_AT) / 3) ** 2);
+  return dist;
+}
+function eyeActing(t) {
+  const hit = t - STAB, tremble = smooth((t - NEEDLE_AT) / 6) * (1 - smooth((t - HOLD_AT) / 0.5));
+  let gx = 0, gy = 0, pupil = PUPIL_R, c = 0;
+  if (t >= SEARCH_AT && t < NEEDLE_AT) {
+    for (const [when, x, y] of [[3.0, -0.22, 0], [4.1, 0.24, -0.02], [5.0, 0.2, 0.06], [5.8, -0.18, 0.05], [6.7, 0, -0.06], [7.6, 0.19, 0.06]])
+      if (t >= when) { gx = x; gy = y; }
+    pupil = 0.085;
+  } else if (t >= NEEDLE_AT) {
+    gx = 0.11; gy = 0.045; pupil = lerp(0.085, 0.052, smooth((t - NEEDLE_AT) / 5));
+  }
+  gx += 0.009 * tremble * Math.sin(t * 47);
+  gy += 0.006 * tremble * Math.sin(t * 61);
+  for (const when of [1.6, 6.2, 6.55, 12.6])
+    if (t >= when && t < when + 0.24) c = Math.pow(Math.sin(Math.PI * (t - when) / 0.24), 0.7);
+  if (hit > 0) {
+    const spasm = 0.75 * Math.abs(Math.sin(hit * 11)) * Math.exp(-hit * 0.9);
+    c = clamp(spasm + 0.2 * smooth((hit - 1) / 2) + 0.36 * smooth((t - PULL_AT - 3) / 4));
+    const roll = smooth((t - PULL_AT - 1) / 5);
+    gx = 0.11 - 0.07 * roll + 0.02 * Math.sin(t * 29) * Math.exp(-hit * 0.7);
+    gy = 0.045 - 0.13 * roll;
+    pupil = lerp(0.052, 0.14, smooth(hit / 6));
+  }
+  return [c, gx, gy, pupil];
+}
+function bleedPaths(rows, half) {
+  const rng = seeded(9), paths = [], bottom = rows / half;
+  for (const [x0, delay, speed, width] of [[0.14, 1.0, 0.16, 0.034], [0.02, 2.6, 0.11, 0.024], [-0.62, 5.0, 0.09, 0.028], [0.30, 6.2, 0.07, 0.018], [-0.10, 8.0, 0.13, 0.016]]) {
+    const L = lids(x0, 0.35, 0), points = [];
+    let x = x0, y = (L ? L[2] : 0.1) - 0.02;
+    while (y < bottom) {
+      points.push([x, y]);
+      x += between(rng, -0.006, 0.006) + 0.0012 * (x0 > 0 ? 1 : -1);
+      y += 0.012;
+    }
+    paths.push([delay, speed, width, points]);
+  }
+  return paths;
+}
+
+function horrorFrame(cols, rows, t, iris) {
+  const half = cols / 2, hit = t - STAB;
+  SAD = t > STAB + 3 ? 0 : t < NEEDLE_AT + 3 ? -0.3 : -0.6;
+  const [c, gx, gy, pupil] = eyeActing(t);
+  const base = render(cols, rows, c, gx, gy, pupil, iris);
+  let frame = base.map(l => l.slice());
+  const dx = 0.74, dy = 0.67, wx = gx, wy = -0.035 + gy;
+  const dist = needleDistance(t), tipx = wx + dx * dist, tipy = wy + dy * dist;
+  const irritation = smooth((t - NEEDLE_AT) / 8);
+  const dent = smooth((t - STAB + 0.05) / 0.08) * (1 - 0.6 * smooth((t - PULL_AT - 1) / 2));
+  const geo = [];
+  for (let i = 0; i < cols; i++) geo.push(lids((i + 0.5 - half) / half, Math.round(c * 24) / 24, gy));
+
+  for (let j = 0; j < rows; j++) {
+    const y = (j + 0.5 - rows / 2) * 2 / half;
+    for (let i = 0; i < cols; i++) {
+      const x = (i + 0.5 - half) / half, L = geo[i], inside = !!(L && L[1] < y && y < L[2]);
+      const rx = x - wx, ry = y - wy, r = Math.hypot(rx, ry);
+      let item = frame[j][i];
+      if (inside && dent > 0 && r < 0.2) {              // el ojo se hunde
+        const pull = 1 + 0.75 * dent * (1 - r / 0.2) ** 2;
+        const si = Math.floor((wx + rx * pull) * half + half), sj = Math.floor((wy + ry * pull) * half / 2 + rows / 2);
+        if (si >= 0 && si < cols && sj >= 0 && sj < rows) item = base[sj][si];
+        const k = 1 - 0.55 * dent * (1 - r / 0.2);
+        item = [item[0], shade(item[1], k), shade(item[2], k)];
+      }
+      if (inside && irritation > 0 && r > IRIS_R)
+        item = tintCell(item, [150, 22, 28], 0.55 * irritation * clamp((r - IRIS_R) * 1.8) * softNoise(x * 9, y * 14));
+      if (hit > 0 && inside) {                          // sangre dentro del ojo
+        const wob = softNoise(x * 13 + 5, y * 17) - 0.5 + 0.5 * (softNoise(x * 31, y * 41) - 0.5);
+        const reach = 0.04 + 0.27 * Math.pow(smooth(hit / 6), 0.8);
+        const blood = clamp((reach + 0.2 * wob - Math.hypot(rx * 0.85, ry * 1.25)) / 0.09);
+        if (blood) {
+          const deep = clamp(0.25 + 1.1 * softNoise(x * 22 + 3, y * 34) - 0.6 * r);
+          item = tintCell(item, [lerp(165, 58, deep), 0, lerp(14, 3, deep)], blood * lerp(0.42, 0.9, deep));
+          if (blood > 0.7 && softNoise(x * 38, y * 55 + 7) > 0.83) item = tintCell(item, [255, 175, 170], 0.5, "'");
+        }
+        const level = wy + IRIS_R - 0.23 * smooth((hit - 1.5) / 8);
+        if (r < IRIS_R && y > level + 0.008 * Math.sin(x * 40 + t * 2))
+          item = tintCell(item, [88, 0, 4], 0.86, y - level < 2 / half ? "_" : null);
+      }
+      if (hit > 0) {                                    // la herida
+        const ragged = 1 + 0.5 * (softNoise(Math.atan2(ry, rx) * 4 + 9, 1.5) - 0.5);
+        const hole = (0.026 + 0.014 * smooth(hit / 2)) * ragged;
+        if (inside && r < hole) item = [r < hole * 0.7 ? " " : ":", [68, 0, 0], [8, 0, 0]];
+        else if (inside && r < hole + 0.018) item = tintCell(item, rx + ry > 0 ? [190, 20, 24] : [250, 170, 160], 0.7);
+        const gelY = wy + 0.02 + 0.09 * smooth((hit - 2) / 7);
+        const gel = Math.hypot((x - wx - 0.012) / 0.042, (y - (wy + gelY) / 2) / (0.02 + (gelY - wy) / 2));
+        if (hit > 2 && gel < 1) {
+          const shine = x - wx < -0.005 && gel > 0.4;
+          item = tintCell(item, shine ? [240, 225, 225] : [185, 130, 135], shine ? 0.75 : 0.38, shine ? "'" : null);
+        }
+      }
+      frame[j][i] = item;
+    }
+  }
+  const paintCell = (x, y, color, amount, ch) => {
+    const i = Math.floor(x * half + half), j = Math.floor(y * half / 2 + rows / 2);
+    if (i >= 0 && i < cols && j >= 0 && j < rows) frame[j][i] = tintCell(frame[j][i], color, amount, ch);
+  };
+  if (hit > 0) {                                        // hilos de sangre
+    const step = 1 / half;
+    for (const [delay, speed, width, points] of bleedPaths(rows, half)) {
+      const age = hit - delay;
+      if (age <= 0) continue;
+      const front = Math.min(points.length, Math.floor(speed * (age + 0.35 * Math.sin(age * 2.1)) / 0.012));
+      const seen = new Set();
+      for (let k = 0; k < front; k++) {
+        const [x, y] = points[k];
+        let thick = width * (0.65 + 0.35 * softNoise(k * 0.15, delay)) * smooth(age / 3);
+        if (front - k < 5) thick *= 1.7;
+        for (let u = -thick; u <= thick; u += step) {
+          const spot = Math.floor((x + u) * half + half) + "," + Math.floor(y * half / 2 + rows / 2);
+          if (seen.has(spot)) continue;
+          seen.add(spot);
+          const side = u / (thick || 1);
+          paintCell(x + u, y, side > 0.35 ? [92, 0, 4] : [138, 4, 10], 0.9, k % 9 ? ":" : ".");
+          if (front - k === 3 && side < -0.2) paintCell(x + u, y, [255, 190, 190], 0.75, "*");
+        }
+      }
+    }
+  }
+  const steel = new Set();
+  if (t > NEEDLE_AT && t < PULL_AT + 3) {               // la aguja
+    const bloody = smooth((t - PULL_AT) / 0.5);
+    for (let j = 0; j < rows; j++) {
+      const y = (j + 0.5 - rows / 2) * 2 / half;
+      for (let i = 0; i < cols; i++) {
+        const x = (i + 0.5 - half) / half, rx = x - tipx, ry = y - tipy;
+        const along = rx * dx + ry * dy, across = ry * dx - rx * dy, hidden = Math.max(0, -dist);
+        const width = along < 0.8 ? Math.min(0.008 + along * 0.1, 0.046) : 0.11;
+        if (along >= hidden && Math.abs(across) < width) {
+          const u = across / width;
+          let lum = 0.22 + 0.78 * Math.exp(-(((u + 0.4) / 0.28) ** 2)) + 0.15 * Math.max(0, u - 0.6);
+          if (along > 0.8) lum *= 0.45 + 0.1 * (Math.floor(along * 40) % 2);
+          let metal = shade([205, 216, 232], lum);
+          if (along < 0.22 && softNoise(along * 30, across * 60) < 0.75 * bloody) metal = shade([150, 8, 14], 0.5 + lum);
+          frame[j][i] = [Math.abs(u) < 0.55 || width < 0.012 ? "\\" : ":", shade(metal, 1.25), shade(metal, 0.9)];
+          steel.add(j * cols + i);
+        } else if (hit < 0 && along > 0 && Math.abs(across + 0.06 + 0.12 * Math.max(0, dist)) < width) {
+          frame[j][i] = tintCell(frame[j][i], BLACK, 0.45);
+        }
+      }
+    }
+  }
+  const closing = smooth((t - 1) / (HOLD_AT - 1));
+  const pulse = hit > 0.4 ? Math.max(0, Math.sin(t * 7.5)) ** 6 * Math.exp(-Math.max(0, hit) / 6) : 0;
+  const fade = 1 - smooth((t - BLACK_AT + 4) / 4);
+  for (let j = 0; j < rows; j++) {                      // oscuridad y fundido
+    const y = (j + 0.5 - rows / 2) * 2 / half;
+    for (let i = 0; i < cols; i++) {
+      let [ch, fg, bg] = frame[j][i];
+      const x = (i + 0.5 - half) / half, far = Math.hypot(x - wx * 0.6, y * 1.7);
+      let k = 1 - 0.85 * closing * smooth((far - 0.45) / 0.6);
+      if (steel.has(j * cols + i)) k = Math.max(k, 0.8);
+      if (hit >= 0 && hit < 0.1) { fg = mix(fg, [255, 215, 210], 0.55); bg = mix(bg, [170, 0, 0], 0.6); }
+      else if (pulse > 0.05 && far > 0.55) bg = mix(bg, [80, 0, 0], 0.35 * pulse);
+      frame[j][i] = fade <= 0 ? BLANK : [ch, shade(fg, k * fade), shade(bg, k * fade)];
+    }
+  }
+  if (hit >= 0 && hit < 0.8) {                          // sacudida
+    const power = 1 - hit / 0.8, rng = seeded(Math.floor(t * 30));
+    const sx = Math.round(between(rng, -4, 4) * power), sy = Math.round(between(rng, -2, 2) * power);
+    frame = frame.map((line, j) => line.map((_, i) => frame[(j + sy + rows) % rows][(i + sx + cols) % cols]));
+  }
+  return frame;
+}
+
+// ===================== SONIDO =====================
+const RATE = 22050;
+function resonator(signal, freq, width) {
+  const r = Math.exp(-Math.PI * width / RATE), a1 = 2 * r * Math.cos(TAU * freq / RATE), a2 = -r * r;
+  const out = new Float32Array(signal.length);
+  let y1 = 0, y2 = 0;
+  for (let k = 0; k < signal.length; k++) {
+    const y = (1 - r) * signal[k] + a1 * y1 + a2 * y2;
+    y2 = y1; y1 = y; out[k] = y;
+  }
+  return out;
+}
+function voiceSound(rng, length, pitch, rough, breath, vowel = [900, 1450, 2850, 3800]) {
+  const n = Math.floor(length * RATE), source = new Float32Array(n);
+  let phase = 0, drift = 0, wobble = 70, am = 0;
+  for (let k = 0; k < n; k++) {
+    const u = k / n;
+    let f = pitch[pitch.length - 1][1];
+    for (let p = 0; p + 1 < pitch.length; p++) {
+      const [u0, f0] = pitch[p], [u1, f1] = pitch[p + 1];
+      if (u < u1) { f = lerp(f0, f1, smooth((u - u0) / (u1 - u0))); break; }
+    }
+    drift = 0.995 * drift + between(rng, -0.004, 0.004);
+    f *= 1 + drift + 0.02 * Math.sin(TAU * 5.5 * k / RATE);
+    phase += f / RATE;
+    let g = (2 * (phase % 1) - 1) - 0.6 * Math.sin(Math.PI * phase);
+    if (k % 180 === 0) wobble = between(rng, 55, 95);
+    am += TAU * wobble / RATE;
+    g *= 1 - rough * (0.5 + 0.5 * Math.sin(am));
+    source[k] = g + breath * between(rng, -1, 1);
+  }
+  const out = new Float32Array(n);
+  const widths = [110, 140, 220, 320], levels = [1, 0.8, 0.65, 0.35];
+  for (let f = 0; f < 4; f++) {
+    const band = resonator(source, vowel[f], widths[f]);
+    for (let k = 0; k < n; k++) out[k] += band[k] * levels[f];
+  }
+  let peak = 0;
+  for (const v of out) peak = Math.max(peak, Math.abs(v));
+  const attack = Math.floor(0.03 * RATE), release = Math.floor(Math.min(0.35, length * 0.4) * RATE);
+  for (let k = 0; k < n; k++) out[k] = Math.tanh(2.6 * out[k] / (peak || 1)) * Math.min(1, k / attack, (n - k) / release);
+  return out;
+}
+function echo(signal, wet = 0.32, tail = 1.2) {
+  const n = signal.length + Math.floor(tail * RATE), dry = new Float32Array(n), room = new Float32Array(n);
+  dry.set(signal);
+  for (const [delay, feedback] of [[0.0297, 0.78], [0.0371, 0.76], [0.0411, 0.74], [0.0437, 0.72]]) {
+    const d = Math.floor(delay * RATE * 1.7), line = dry.slice();
+    for (let k = d; k < n; k++) line[k] += line[k - d] * feedback;
+    for (let k = d; k < n; k++) room[k] += (line[k] - dry[k]) * 0.25;
+  }
+  return dry.map((a, k) => a * (1 - wet) + room[k] * wet);
+}
+
+function buildSound(custom) {   // custom: grabación opcional (grito.wav)
+  const rng = seeded(3), total = Math.floor(RATE * HORROR_TIME), out = new Float32Array(total);
+  const add = (start, length, fn) => {
+    const first = Math.floor(start * RATE), end = Math.min(Math.floor(length * RATE), total - first);
+    for (let k = 0; k < end; k++) out[first + k] += fn(k / RATE);
+  };
+  const mixIn = (start, samples, level) => {
+    const first = Math.floor(start * RATE);
+    for (let k = 0; k < samples.length && first + k < total; k++) out[first + k] += samples[k] * level;
+  };
+  const sin = Math.sin, exp = Math.exp;
+  add(0, HOLD_AT, t => (0.04 + 0.11 * t / HOLD_AT) * Math.min(1, t / 2, (HOLD_AT - t) * 30)
+      * (sin(TAU * 48 * t) + sin(TAU * 50.7 * t) + 0.4 * sin(TAU * 97 * t)));
+  add(NEEDLE_AT + 1, HOLD_AT - NEEDLE_AT - 1, t => 0.012 * t * Math.min(1, (HOLD_AT - NEEDLE_AT - 1 - t) * 40)
+      * (sin(TAU * (740 * t + 6 * t * t)) + sin(TAU * (787 * t + 8 * t * t)) + sin(TAU * (1109 * t + 9 * t * t))));
+  const beat = (at, level) => {
+    for (const [off, k] of [[0, 1], [0.19, 0.7]])
+      add(at + off, 0.22, t => level * k * sin(TAU * (68 * t - 80 * t * t)) * Math.min(1, t * 200) * exp(-t * 18));
+  };
+  for (let at = 0.3; at < HOLD_AT - 0.3;) { const u = at / HOLD_AT; beat(at, 0.35 + 0.35 * u); at += lerp(1.25, 0.42, u * u); }
+  for (let at = STAB + 0.5; at < BLACK_AT - 2.5;) {
+    const u = (at - STAB) / (BLACK_AT - 2.5 - STAB); beat(at, 0.6 * (1 - 0.6 * u)); at += lerp(0.38, 2.1, u * u);
+  }
+  const breath = (at, length, level, inhale) => {
+    const n = Math.floor(length * RATE), white = new Float32Array(n);
+    for (let k = 0; k < n; k++) white[k] = between(rng, -1, 1);
+    const air = resonator(white, inhale ? 1500 : 900, 700);
+    mixIn(at, air.map((v, k) => v * Math.pow(sin(Math.PI * k / n), 1.5) * (1 + 0.5 * sin(TAU * 9 * k / RATE))), level);
+  };
+  for (let at = SEARCH_AT; at < HOLD_AT - 1.2;) {
+    const length = lerp(1.2, 0.45, (at - SEARCH_AT) / (HOLD_AT - SEARCH_AT));
+    breath(at, length, 0.45, true); breath(at + length, length, 0.35, false);
+    at += length * 2.15;
+  }
+  breath(HOLD_AT + 0.1, 0.7, 0.5, true);
+  for (const [start, length] of NEEDLE_STEPS)
+    add(start, length, t => 0.035 * sin(Math.PI * t / length)
+        * [2093, 2637, 3322].reduce((s, f) => s + sin(TAU * f * t + 3 * sin(TAU * 7 * t)), 0)
+        * (0.6 + 0.4 * sin(TAU * 31 * t)));
+  const drip = (at, level) => add(at, 0.12, t => level * sin(TAU * (900 * t + 5200 * t * t)) * exp(-t * 45));
+  drip(HOLD_AT + 1.5, 0.35);
+  let low = 0;
+  const squish = t => {
+    low += 0.18 * (between(rng, -1, 1) - low);
+    return 2.2 * low * (sin(TAU * 37 * t * (1 + t)) > 0.2 ? 1 : 0.25) * exp(-t * 7);
+  };
+  add(STAB, 0.8, squish);
+  add(STAB, 0.5, t => 0.8 * sin(TAU * (110 * t - 120 * t * t)) * exp(-t * 9));
+  add(STAB, 0.05, t => between(rng, -0.8, 0.8) * (1 - t / 0.05));
+  if (custom) mixIn(STAB + 0.12, custom, 0.95);
+  else {
+    const first = voiceSound(rng, 2.3, [[0, 520], [0.08, 1180], [0.35, 1050], [0.42, 1390], [0.7, 1120], [1, 620]], 0.55, 0.35);
+    const second = voiceSound(rng, 1.7, [[0, 700], [0.15, 990], [0.5, 900], [0.55, 610], [0.62, 930], [1, 430]], 0.7, 0.55, [780, 1300, 2700, 3600]);
+    mixIn(STAB + 0.12, echo(first), 0.95);
+    breath(STAB + 2.55, 0.4, 1.0, true);
+    mixIn(STAB + 3.0, echo(second), 0.7);
+    [5.4, 6.3, 7.0, 8.1, 9.6].forEach((at, k) => {
+      const sob = voiceSound(rng, 0.55 - 0.04 * k, [[0, 430 - 30 * k], [0.3, 500 - 40 * k], [1, 280]], 0.35, 0.8, [600, 1100, 2600, 3500]);
+      mixIn(STAB + at, echo(sob, 0.4, 0.8), 0.36 - 0.05 * k);
+    });
+  }
+  add(PULL_AT, 2.0, t => 0.5 * squish(t % 0.5) * (1 - t / 2));
+  for (let at = PULL_AT + 1.2; at < BLACK_AT - 0.5; at += between(rng, 0.25, 0.9)) drip(at, between(rng, 0.12, 0.28));
+  add(BLACK_AT - 5, 6.5, t => 0.05 * Math.min(1, t / 3, (6.5 - t) / 1.5) * sin(TAU * 3150 * t));
+  return out.map(v => Math.tanh(v) * 0.95);
+}
+
+// ===================== MENÚ =====================
+const LETTERS = {
+  E: ["#####", "#....", "####.", "#....", "#####"], Y: ["#...#", ".#.#.", "..#..", "..#..", "..#.."],
+  S: [".####", "#....", ".###.", "....#", "####."], I: ["#####", "..#..", "..#..", "..#..", "#####"],
+  M: ["#...#", "##.##", "#.#.#", "#...#", "#...#"], U: ["#...#", "#...#", "#...#", "#...#", ".###."],
+  L: ["#....", "#....", "#....", "#....", "#####"], A: [".###.", "#...#", "#####", "#...#", "#...#"],
+  T: ["#####", "..#..", "..#..", "..#..", "..#.."], O: [".###.", "#...#", "#...#", "#...#", ".###."],
+  R: ["####.", "#...#", "####.", "#..#.", "#...#"]
+};
+const WATCHERS = [[0.08, 0.16, 0], [0.89, 0.11, 2.1], [0.13, 0.72, 4.3], [0.84, 0.66, 1.2],
+                  [0.24, 0.90, 3.0], [0.93, 0.87, 5.2], [0.05, 0.45, 6.1], [0.95, 0.42, 3.7]];
+
+function menuFrame(cols, rows, t) {
+  const frame = [];
+  for (let j = 0; j < rows; j++) {                      // niebla
+    const line = [];
+    for (let i = 0; i < cols; i++) {
+      const fog = (softNoise(i * 0.07 + t * 0.35, j * 0.16) + 0.5 * softNoise(i * 0.17 - t * 0.5, j * 0.33 + 9)) / 1.5;
+      const k = clamp(1.15 - 0.75 * Math.hypot((i / cols - 0.5) * 2, (j / rows - 0.5) * 2)), n = noise(i, j);
+      line.push([n > 0.985 ? "." : fog > 0.68 && n > 0.8 ? ":" : " ", shade([120, 70, 75], k),
+                 shade([6 + 46 * fog * fog, 3 + 8 * fog, 6 + 14 * fog], k)]);
+    }
+    frame.push(line);
+  }
+  const text = (col, row, str, color, bg) => {
+    if (row < 0 || row >= rows) return;
+    for (let k = 0; k < str.length; k++)
+      if (col + k >= 0 && col + k < cols) frame[row][col + k] = [str[k], color, bg || frame[row][col + k][2]];
+  };
+  for (const [x, y, phase] of WATCHERS) {               // ojitos en la oscuridad
+    const cycle = (t + phase) % 7;
+    if (cycle > 1.5 && cycle < 5.5 && !(cycle > 3.4 && cycle < 3.55)) {
+      const glow = Math.min(1, cycle - 1.5, 5.5 - cycle), eye = Math.sin(t * 0.7 + phase) > 0 ? "( @)" : "(@ )";
+      for (const off of [-4, 3]) text(Math.floor(x * cols) + off, Math.floor(y * rows), eye, shade([190, 25, 30], glow));
+    }
+  }
+  const top = Math.max(1, Math.floor(rows / 2) - 11), big = cols >= 60 && rows >= 24;
+  const flicker = Math.sin(t * 23) > 0.6 && Math.sin(t * 1.7) > 0.93 ? 0.55 : 1;
+  let buttonRow;
+  if (big) {
+    for (const [word, row, wide] of [["EYE", top, 2], ["SIMULATOR", top + 6, 1]]) {
+      const start = Math.floor((cols - (word.length * 6 * wide - wide)) / 2);
+      [...word].forEach((letter, n) => LETTERS[letter].forEach((pattern, dy) => [...pattern].forEach((dot, dx) => {
+        if (dot === "#") text(start + (n * 6 + dx) * wide, row + dy, "#".repeat(wide),
+                              shade([255, 90, 80], flicker), shade([205 - 28 * dy, 8, 14], flicker));
+      })));
+    }
+    const bottom = top + 11, start = Math.floor((cols - 53) / 2);
+    [0, 8, 16, 19, 30, 40, 48].forEach((offset, k) => { // gotas
+      const length = Math.floor((t * (0.7 + 0.25 * noise(k, 4)) + noise(k, 8) * 6) % 7);
+      for (let d = 0; d < Math.min(length, 4); d++) text(start + offset, bottom + d, " ", BLACK, shade([150 - 22 * d, 0, 6], flicker));
+      if (length) text(start + offset, bottom + Math.min(length, 4), length < 5 ? "o" : ".", [190, 10, 15]);
+    });
+    buttonRow = bottom + 7;
+  } else {
+    text(Math.floor((cols - 13) / 2), top + 2, "EYE SIMULATOR", [220, 20, 25]);
+    buttonRow = top + 6;
+  }
+  buttonRow = Math.min(buttonRow, rows - 3);
+  const width = 24, col = Math.floor((cols - width) / 2), beat = Math.max(0, Math.sin(t * 4.2)) ** 8;
+  const border = shade([150 + 105 * beat, 20, 25], 1), fill = shade([35 + 60 * beat, 0, 4], 1);
+  text(col, buttonRow - 1, "+" + "-".repeat(width - 2) + "+", border, fill);
+  text(col, buttonRow, "|        INICIAR       |", [255, 225, 220], fill);
+  text(col, buttonRow + 1, "+" + "-".repeat(width - 2) + "+", border, fill);
+  return [frame, [col, buttonRow - 1, col + width, buttonRow + 2]];
+}
+
+// ===================== PANTALLA, CONTROLES Y BUCLE =====================
+const canvas = document.getElementById("pantalla"), ctx = canvas.getContext("2d");
+let cellW = 8, cellH = 16, cols = 0, rows = 0, shown = [], dirty = true;
+let mode = "menu", button = null, life, tear, horrorAt = 0, pokes = 0, lastPoke = 0, color = 0;
+const startedAt = performance.now() / 1000;
+const seconds = () => performance.now() / 1000;
+
+function layout() {                   // calcula cuántas letras entran
+  const w = window.innerWidth, h = window.innerHeight;
+  if (mode === "menu") {
+    cellW = Math.max(4, Math.min(w / 62, h / 52, 9));
+    cellH = cellW * 2;
+    cols = Math.floor(w / cellW); rows = Math.floor(h / cellH);
+  } else {
+    cols = Math.max(64, Math.min(MAX_COLS, Math.floor(w / 6)));
+    cellW = Math.min(w / cols, h / (Math.floor(cols * 0.305) * 2));
+    cellH = cellW * 2;
+    rows = Math.floor(cols * 0.305);
+  }
+  const ratio = window.devicePixelRatio || 1;
+  canvas.style.width = cols * cellW + "px"; canvas.style.height = rows * cellH + "px";
+  canvas.width = Math.round(cols * cellW * ratio); canvas.height = Math.round(rows * cellH * ratio);
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.font = (cellH * 0.82) + "px 'DejaVu Sans Mono', Consolas, Menlo, monospace";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  shown = []; dirty = false;
+}
+function paint(frame) {               // redibuja solo lo que cambió
+  for (let j = 0; j < rows; j++)
+    for (let i = 0; i < cols; i++) {
+      const [ch, fg, bg] = frame[j][i], k = j * cols + i;
+      const key = ch + fg + "/" + bg;
+      if (shown[k] === key) continue;
+      shown[k] = key;
+      const x = i * cellW, y = j * cellH;
+      ctx.fillStyle = `rgb(${bg})`;
+      ctx.fillRect(x, y, cellW + 0.6, cellH + 0.6);
+      if (ch !== " ") { ctx.fillStyle = `rgb(${fg})`; ctx.fillText(ch, x + cellW / 2, y + cellH / 2); }
+    }
+}
+
+let audio = null, soundBuffer = null, playing = null;
+async function prepareSound() {       // se llama al tocar INICIAR (lo exige el navegador)
+  const Context = window.AudioContext || window.webkitAudioContext;
+  if (!Context) return;
+  if (!audio) audio = new Context();
+  audio.resume();
+  if (soundBuffer) return;
+  let custom = null;
+  try {                               // si hay un grito.wav al lado del .html, se usa
+    const response = await fetch("grito.wav");
+    if (response.ok) {
+      const decoded = await audio.decodeAudioData(await response.arrayBuffer());
+      const data = decoded.getChannelData(0), step = decoded.sampleRate / RATE;
+      custom = new Float32Array(Math.floor(data.length / step)).map((_, k) => data[Math.floor(k * step)]);
+    }
+  } catch (e) { /* sin grabación: se usa la voz generada */ }
+  const samples = buildSound(custom);
+  soundBuffer = audio.createBuffer(1, samples.length, RATE);
+  soundBuffer.getChannelData(0).set(samples);
+}
+function stopSound() { if (playing) { playing.stop(); playing = null; } }
+
+function startEye() {
+  mode = "eye"; dirty = true; SAD = 0; pokes = 0;
+  life = new Life(seconds()); tear = new Tear();
+  setTimeout(prepareSound, 50);
+  if (audio) audio.resume();
+  else { const Context = window.AudioContext || window.webkitAudioContext; if (Context) audio = new Context(); }
+}
+function startHorror() {
+  mode = "horror"; horrorAt = seconds(); shown = [];
+  if (audio && soundBuffer) {
+    stopSound();
+    playing = audio.createBufferSource();
+    playing.buffer = soundBuffer;
+    playing.connect(audio.destination);
+    playing.start();
+  }
+}
+function toMenu() { stopSound(); mode = "menu"; SAD = 0; dirty = true; }
+
+function pointer(event) {
+  const box = canvas.getBoundingClientRect();
+  return [(event.clientX - box.left) / cellW, (event.clientY - box.top) / cellH];
+}
+window.addEventListener("pointermove", e => {
+  mouse = [clamp((e.clientX - window.innerWidth / 2) / (window.innerWidth * 0.35), -1, 1),
+           clamp((e.clientY - window.innerHeight / 2) / (window.innerHeight * 0.3), -1, 1)];
+  lastMouse = seconds();
+  if (mode === "menu" && button) {
+    const [i, j] = pointer(e);
+    canvas.style.cursor = i >= button[0] && i < button[2] && j >= button[1] && j < button[3] ? "pointer" : "default";
+  }
+});
+canvas.addEventListener("pointerdown", e => {
+  canvas.focus();
+  const [i, j] = pointer(e), now = seconds();
+  if (mode === "menu") {
+    if (button && i >= button[0] && i < button[2] && j >= button[1] && j < button[3]) startEye();
+  } else if (mode === "eye") {
+    canvas.style.cursor = "default";
+    pokes = now - lastPoke < CLICK_PAUSE ? pokes + 1 : 1;
+    lastPoke = now;
+    if (life.start === null) life.force(now, 0.07, 0.04, 0.16);
+    if (pokes >= CLICKS_TO_HORROR) startHorror();
+  }
+});
+window.addEventListener("keydown", e => {
+  const key = e.key.toLowerCase();
+  if (mode === "menu") { if (key === "enter") startEye(); return; }
+  if (key === "q" || key === "escape") toMenu();
+  else if (mode === "eye") {
+    if (key === " ") { e.preventDefault(); life.blink(seconds()); }
+    if (key === "l") tear.begin(seconds());
+    if (key === "c") color = (color + 1) % Object.keys(COLORS).length;
+  }
+});
+window.addEventListener("resize", () => { dirty = true; });
+
+let last = 0;
+function loop() {
+  requestAnimationFrame(loop);
+  const now = seconds();
+  if (now - last < 1 / 31) return;    // unos 30 cuadros por segundo
+  last = now;
+  if (dirty) layout();
+  const iris = Object.values(COLORS)[color];
+  if (mode === "menu") {
+    const [frame, zone] = menuFrame(cols, rows, now - startedAt);
+    button = zone;
+    paint(frame);
+  } else if (mode === "horror") {
+    if (now - horrorAt > HORROR_TIME) { toMenu(); return; }
+    paint(horrorFrame(cols, rows, now - horrorAt, iris));
+  } else {
+    const t = tear.update(now, life), [c, gx, gy, pupil] = life.update(now);
+    let frame = render(cols, rows, c, gx, gy, pupil, iris);
+    if (t !== null) frame = drawTear(frame, t, Math.round(c * 24) / 24, gx, gy);
+    paint(frame);
+  }
+}
+layout();
+loop();
+</script>
+</body>
+</html>
