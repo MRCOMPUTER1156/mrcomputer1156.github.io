@@ -875,6 +875,7 @@ const BURST = 0.3, FLY = 0.25;         // duración de cada ráfaga y lo que tar
 const EYE_SHUT = 3.25;
 const OPEN_AT = 5.6, OPEN_TIME = 2.2;   // cuándo vuelve a abrir y cuánto tarda
 const COCO = [218, 218, 212], COCO_DARK = [150, 152, 158], COCO_LIGHT = [250, 250, 246];
+const WASH = [9.0, 9.8, 10.6], END_AT = 11.6;   // parpadeos que lo limpian y final
 const AIM = [0.03, -0.05], SOURCE = [1.12, -0.66];   // el chorro entra desde fuera de la pantalla
 let shower = null, voiceBuffer = null, rainNode = null;
 
@@ -993,7 +994,7 @@ function showerFrame(cols, rows, now, iris) {
     const look = smooth(j / 0.4);
     gx = 0.19 * look * (1 - smooth((j - 1.2) / 1));
     gy = -0.07 * look + 0.14 * smooth((j - 1.4) / 1.5);
-    pupil = j < BURSTS[0] ? 0.078 : 0.07;
+    pupil = lerp(j < BURSTS[0] ? 0.078 : 0.07, PUPIL_R, smooth((j - WASH[0]) / 2.2));
     // cada ráfaga lo hace cerrar un poco más
     c = 0;
     BURSTS.forEach((at, n) => {
@@ -1006,14 +1007,16 @@ function showerFrame(cols, rows, now, iris) {
     if (j > OPEN_AT) {                       // abre de a poco, todavía molesto
       const k = (j - OPEN_AT) / OPEN_TIME;
       c = lerp(1, 0.22, smooth(k));
-      for (const at of [0.9, 1.6, 2.7, 4.5]) blinkAt(j - OPEN_AT, at, 0.3);
-      gx = 0.05 * Math.sin((j - OPEN_AT) * 0.8) * smooth(k);
+      c *= 1 - smooth((j - WASH[0]) / 1.8);
+      for (const at of [0.9, 1.6]) blinkAt(j - OPEN_AT, at, 0.3);
+      for (const at of WASH) blinkAt(j, at - 0.22, 0.44);
+      gx = 0.05 * Math.sin((j - OPEN_AT) * 0.8) * smooth(k) * (1 - smooth((j - WASH[0]) / 1.8));
       gy = 0.03 * (1 - smooth(k));
     }
   }
   const pain = smooth((j - 1.1) / 2);
   const open = smooth((j - OPEN_AT) / OPEN_TIME);      // 0 cerrado, 1 reabierto
-  const frame = render(cols, rows, c, gx, gy, pupil, iris).map(l => l.slice());
+  const base = render(cols, rows, c, gx, gy, pupil, iris), frame = base.map(l => l.slice());
   const qc = Math.round(c * 24) / 24, geo = [];
   for (let i = 0; i < cols; i++) geo.push(lids((i + 0.5 - half) / half, qc, gy));
   const paintCell = (x, y, color, amount, ch) => {
@@ -1148,7 +1151,20 @@ function showerFrame(cols, rows, now, iris) {
                   COCO, 0.95 - 0.5 * life, life < 0.5 ? "*" : ".");
     }
   }
+  // --- cada parpadeo se lleva una parte del líquido y del ardor ---
+  const clean = WASH.reduce((sum, at) => sum + smooth((j - at + 0.12) / 0.24), 0) / WASH.length;
+  if (clean > 0) eachCell((x, y, i, k) => {
+    const [ch, fg, bg] = frame[k][i], [ch0, fg0, bg0] = base[k][i];
+    frame[k][i] = clean >= 1 ? base[k][i]
+      : [clean < 0.5 ? ch : ch0, shade(mix(fg, fg0, clean), 1), shade(mix(bg, bg0, clean), 1)];
+  });
+  if (j >= END_AT) finishShower(now);
   return frame;
+}
+
+function finishShower(now) {           // vuelve solo al ojo normal, sin salto
+  mode = "eye"; SAD = 0; pokes = 0; shower = null;
+  life = new Life(now); tear = new Tear();
 }
 
 // ===================== PANTALLA, CONTROLES Y BUCLE =====================
@@ -1267,9 +1283,6 @@ canvas.addEventListener("pointerdown", e => {
   const [i, j] = pointer(e), now = seconds();
   if (mode === "menu") {
     if (button && i >= button[0] && i < button[2] && j >= button[1] && j < button[3]) startEye();
-  } else if (mode === "champu") {
-    // al terminar la escena, un toque devuelve el ojo normal
-    if (shower.jet !== null && now - shower.jet > OPEN_AT + OPEN_TIME) startEye();
   } else if (mode === "eye") {
     canvas.style.cursor = "default";
     pokes = now - lastPoke < CLICK_PAUSE ? pokes + 1 : 1;
@@ -1321,5 +1334,7 @@ function loop() {
 layout();
 loop();
 </script>
+</body>
+</html>
 </body>
 </html>
