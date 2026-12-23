@@ -14,7 +14,6 @@
   #abrirPausa, #pausa { font-family: Consolas, Menlo, monospace; }
   button { font: inherit; cursor: pointer; color: #ffe1dc; background: #26000a; border: 2px solid #96141a; }
   button:hover, button:focus-visible { background: #5f0006; border-color: #ff1c22; outline: none; }
-  #champu { position: fixed; top: 10px; left: 10px; padding: 8px 12px; font-family: Consolas, Menlo, monospace; color: #ffe9a0; }
   #abrirPausa { position: fixed; top: 10px; right: 10px; padding: 8px 12px; opacity: 0.65; }
   #pausa { position: fixed; inset: 0; display: flex; background: rgba(5, 0, 3, 0.85); overflow: auto; padding: 12px; }
   .caja { margin: auto; width: min(360px, 100%); box-sizing: border-box; padding: 20px; background: #0c0306;
@@ -29,7 +28,6 @@
 <body>
 <canvas id="pantalla" tabindex="0" aria-label="Eye Simulator. Tocá INICIAR o apretá Enter."></canvas>
 <button id="abrirPausa" hidden aria-label="Pausa y controles">II ESC</button>
-<button id="champu" hidden>CHAMPÚ (H)</button>
 <div id="pausa" hidden role="dialog" aria-modal="true" aria-labelledby="tituloPausa">
   <div class="caja">
     <h2 id="tituloPausa">PAUSA</h2>
@@ -1220,14 +1218,13 @@ function stopSound() { if (playing) { playing.stop(); playing = null; } }
 
 function startEye() {
   mode = "eye"; dirty = true; SAD = 0; pokes = 0; pauseButton.hidden = false;
-  champuButton.hidden = false; stopSound(); stopRain(); shower = null;
+  stopSound(); stopRain(); shower = null;
   life = new Life(seconds()); tear = new Tear();
   setTimeout(prepareSound, 50);
   if (audio) audio.resume();
   else { const Context = window.AudioContext || window.webkitAudioContext; if (Context) audio = new Context(); }
 }
 function startHorror() {
-  champuButton.hidden = true;
   mode = "horror"; horrorAt = seconds(); shown = [];
   if (audio && soundBuffer) {
     stopSound();
@@ -1247,10 +1244,8 @@ function setPause(value) {
   if (audio) { if (value) audio.suspend(); else audio.resume(); }   // el sonido también se frena
   if (value) document.getElementById("seguir").focus(); else canvas.focus();
 }
-function toMenu() { setPause(false); stopSound(); stopRain(); shower = null; champuButton.hidden = true; mode = "menu"; SAD = 0; dirty = true; pauseButton.hidden = true; }
+function toMenu() { setPause(false); stopSound(); stopRain(); shower = null; mode = "menu"; SAD = 0; dirty = true; pauseButton.hidden = true; }
 pauseButton.addEventListener("click", () => setPause(true));
-const champuButton = document.getElementById("champu");
-champuButton.addEventListener("click", () => { if (!paused) startShower(); canvas.focus(); });
 document.getElementById("seguir").addEventListener("click", () => setPause(false));
 document.getElementById("inicio").addEventListener("click", toMenu);
 
