@@ -39,6 +39,7 @@
       <tr><td>C</td><td>Cambiar el color</td></tr>
       <tr><td>H</td><td>Ducha y champú de coco</td></tr>
       <tr><td>P</td><td>La pestaña</td></tr>
+      <tr><td>G</td><td>Gotas para el ojo rojo</td></tr>
       <tr><td>ESC</td><td>Pausa</td></tr>
     </table>
     <button id="seguir">SEGUIR</button>
@@ -74,6 +75,7 @@ const TAU = Math.PI * 2;
 
 // ===================== CUENTAS DE APOYO =====================
 let SAD = 0;                          // expresión del ojo
+let CLEAR = 0;                        // 1: ojo blanco, después de las gotas
 const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
 const lerp = (a, b, t) => a + (b - a) * t;
 const smooth = t => { t = clamp(t); return t * t * (3 - 2 * t); };
@@ -228,13 +230,14 @@ function eyeball(x, y, L, gx, gy, pr, iris, n, vein) {
   if (d < IRIS_R + 0.022) light *= 0.76;
   let color = mix(SCLERA, [164, 80, 84], clamp((Math.abs(x) / EYE_W - 0.3) * 0.9));
   let ch = n > 0.7 ? ":" : n > 0.2 ? "." : "'";
+  if (CLEAR) { color = mix([244, 248, 255], [214, 214, 222], clamp((Math.abs(x) / EYE_W - 0.3) * 0.9)); light = Math.min(1, light * 1.15); vein = null; }
   if (s < 0.09) { color = [214, 112, 116]; ch = "o%&"[Math.floor(n * 3)]; light = 0.65 + 0.35 * n; }
   else if (lo - y < 0.036) { if (n > 0.9) { color = [255, 250, 250]; ch = "*"; } else { color = [180, 124, 120]; ch = "_"; } }
   else if (vein) {
     const main = vein[1] > 0.8, back = mix(color, [140, 24, 32], main ? 0.55 : 0.22);
     return [vein[0], shade(main ? [108, 4, 14] : [150, 34, 42], 0.45 + 0.7 * light), shade(back, light * 0.62)];
   }
-  return cell(ch, shade(color, light), 0.62);
+  return cell(ch, shade(color, light), CLEAR ? 0.86 : 0.62);
 }
 
 const CACHE = new Map(), FRAMES = new Map();
@@ -242,7 +245,7 @@ function render(cols, rows, c, gx, gy, pr, iris) {
   const half = cols / 2;
   c = Math.round(c * 24) / 24; pr = Math.round(pr / 0.004) * 0.004;
   gx = Math.round(gx * half) / half; gy = Math.round(gy * half / 2) * 2 / half;
-  const key = cols + "," + rows + "," + SAD;
+  const key = cols + "," + rows + "," + SAD + "," + CLEAR;
   if (!CACHE.has(key)) {
     if (CACHE.size > 16) CACHE.clear();
     CACHE.set(key, { fixed: new Map(), vessels: veins(cols, rows) });
@@ -946,7 +949,7 @@ async function loadVoice() {
 function startShower() {
   const Context = window.AudioContext || window.webkitAudioContext;
   if (!audio && Context) audio = new Context();
-  stopSound(); stopRain();
+  stopSound(); stopRain(); CLEAR = 0;
   if (audio) { audio.resume(); loadVoice(); rainNode = noiseSound(2, 3200, 0.12, true); }
   mode = "champu"; SAD = 0; dirty = true; pokes = 0;
   shower = { start: seconds(), voiceStart: null, voiceDone: false, jet: null, shots: 0 };
@@ -1180,7 +1183,7 @@ function burst(length, freq, gain, tone) {   // ruidito corto: toque, patitas, l
 function startLash() {
   const Context = window.AudioContext || window.webkitAudioContext;
   if (!audio && Context) audio = new Context();
-  stopSound(); stopRain(); shower = null;
+  stopSound(); stopRain(); shower = null; CLEAR = 0;
   if (audio) audio.resume();
   mode = "pestana"; SAD = 0; pokes = 0;
   const sounds = [[3.0, () => burst(0.05, 2500, 0.5)], [8.6, () => burst(0.08, 1800, 0.4)],
@@ -1318,6 +1321,143 @@ function lashFrame(cols, rows, now, iris) {
   return frame;
 }
 
+// ===================== ESCENA DE LAS GOTAS =====================
+let drops = null;
+const DROP_HITS = [[3.0, -0.28, -0.02], [4.4, 0.30, -0.02], [5.8, 0.0, -0.09]];  // [cuándo cae, x, y]
+const FALL = 0.5, DROPS_END = 11.5;
+
+function dripSound(pitch) {            // gota: chasquido mojado + "plic" que sube
+  if (!audio) return;
+  const rate = audio.sampleRate, n = Math.floor(rate * 0.22), buffer = audio.createBuffer(1, n, rate);
+  const data = buffer.getChannelData(0);
+  let phase = 0;
+  for (let k = 0; k < n; k++) {
+    const t = k / rate;
+    phase += TAU * pitch * (520 + 1500 * Math.min(1, t / 0.07)) / rate;
+    data[k] = 0.55 * Math.sin(phase) * Math.min(1, t / 0.004) * Math.exp(-t * 38)
+            + 0.3 * (Math.random() * 2 - 1) * Math.exp(-t * 260);
+  }
+  const source = audio.createBufferSource();
+  source.buffer = buffer; source.connect(audio.destination); source.start();
+}
+
+function startDrops() {
+  const Context = window.AudioContext || window.webkitAudioContext;
+  if (!audio && Context) audio = new Context();
+  stopSound(); stopRain(); shower = null; lash = null;
+  if (audio) audio.resume();
+  drops = { start: seconds(), wasClear: CLEAR, hits: 0 };
+  CLEAR = 0; mode = "gotas"; SAD = 0; pokes = 0;
+}
+
+function dropsFrame(cols, rows, now, iris) {
+  const t = now - drops.start, half = cols / 2;
+  if (drops.hits < DROP_HITS.length && t >= DROP_HITS[drops.hits][0]) dripSound([1, 0.9, 1.1][drops.hits++]);
+
+  // --- actuación: ojo cansado, mira arriba, parpadea con cada gota ---
+  const tired = 0.24 * smooth(t / 0.8) * (1 - smooth((t - 1.8) / 0.6));
+  const up = smooth((t - 1.8) / 0.6) * (1 - smooth((t - 6.6) / 0.8));
+  let c = tired;
+  const blink = (at, length) => {
+    if (t >= at && t < at + length) c = Math.max(c, Math.sin(Math.PI * (t - at) / length));
+  };
+  blink(0.9, 0.55);
+  for (const [hit] of DROP_HITS) blink(hit + 0.08, 0.55);
+  blink(6.9, 0.4); blink(7.5, 0.4); blink(9.2, 0.6);
+  const gx = 0.13 * Math.sin((t - 7.8) * 2) * smooth((t - 7.8) / 0.5) * (1 - smooth((t - 10.3) / 0.8));
+  const gy = -0.07 * up;
+  const pupil = PUPIL_R;
+
+  // el mismo ojo dibujado rojo y blanco; las gotas van pasando de uno al otro
+  const red = render(cols, rows, c, gx, gy, pupil, iris);
+  CLEAR = 1;
+  const white = render(cols, rows, c, gx, gy, pupil, iris);
+  CLEAR = 0;
+  const qc = Math.round(c * 24) / 24, geo = [];
+  for (let i = 0; i < cols; i++) geo.push(lids((i + 0.5 - half) / half, qc, gy));
+  const angry = smooth(t / 1.5);
+  const done = smooth((t - 6.6) / 0.8);
+  const frame = red.map((line, j) => line.map((item, i) => {
+    const x = (i + 0.5 - half) / half, y = (j + 0.5 - rows / 2) * 2 / half, L = geo[i];
+    const inside = !!L && L[1] < y && y < L[2];
+    let clean = done;
+    for (const [hit, hx, hy] of DROP_HITS) {
+      const reach = 0.62 * smooth((t - hit - 0.15) / 1.1);
+      if (reach > 0) clean += clamp((reach - Math.hypot(x - hx, (y - hy) * 1.5)) / 0.16);
+    }
+    if (drops.wasClear) clean = Math.max(clean, 1 - angry);
+    clean = clamp(clean);
+    let cell0 = item;
+    if (inside && Math.hypot(x - gx, y + 0.035 - gy) > IRIS_R)
+      cell0 = tintCell(item, [200, 14, 20], 0.75 * angry * (0.6 + 0.4 * softNoise(x * 9, y * 15)));
+    if (clean <= 0) return cell0;
+    const [ch, fg, bg] = cell0, [ch1, fg1, bg1] = white[j][i];
+    return [clean < 0.5 ? ch : ch1, shade(mix(fg, fg1, clean), 1), shade(mix(bg, bg1, clean), 1)];
+  }));
+  const paintCell = (x, y, color, amount, ch) => {
+    const i = Math.floor(x * half + half), j = Math.floor(y * half / 2 + rows / 2);
+    if (i >= 0 && i < cols && j >= 0 && j < rows) frame[j][i] = tintCell(frame[j][i], color, amount, ch);
+  };
+  const water = [180, 220, 255], shine = [255, 255, 255];
+
+  // --- las gotas cayendo y salpicando ---
+  for (const [hit, hx, hy] of DROP_HITS) {
+    const fall = (t - hit + FALL) / FALL;
+    if (fall > 0 && fall < 1) {
+      const py = lerp(-rows / half - 0.05, hy, fall * fall), r = 0.036;
+      for (let v = -r * 2.2; v <= r; v += 2 / half)
+        for (let u = -r; u <= r; u += 1 / half) {
+          const width = v >= 0 ? Math.sqrt(Math.max(0, r * r - v * v)) : r * (1 + v / (r * 2.2));
+          if (Math.abs(u) > width) continue;
+          const glint = u < -r * 0.2 && v > -r * 0.4 && v < r * 0.3;
+          paintCell(hx + u, py + v, glint ? shine : water, glint ? 1 : 0.85, glint ? "@" : Math.abs(u) > width - 0.015 ? "|" : null);
+        }
+    }
+    const age = t - hit;
+    if (age >= 0 && age < 0.5) {
+      for (let a = 0; a < TAU; a += 0.22) {            // onda
+        const r = 0.03 + age * 0.32;
+        paintCell(hx + Math.cos(a) * r, hy + Math.sin(a) * r * 0.55, water, 0.9 * (1 - age * 2), "~");
+      }
+      for (let k = 0; k < 7; k++) {                    // salpicaditas
+        const a = -Math.PI * (0.08 + 0.84 * noise(k, 127)), r = age * (0.35 + 0.2 * noise(k, 131));
+        paintCell(hx + Math.cos(a) * r, hy + Math.sin(a) * r * 0.7 + age * age * 0.6, shine, 0.9 * (1 - age * 2), "*");
+      }
+    }
+  }
+
+  // --- el líquido que sobra: charquito y dos lagrimitas ---
+  const wet = smooth((t - 3.2) / 2) * (1 - smooth((t - 9.3) / 1.6));
+  if (wet > 0) for (let i = 0; i < cols; i++) {
+    const L = geo[i], x = (i + 0.5 - half) / half;
+    if (!L || Math.abs(x) > 0.64) continue;
+    for (let y = L[2] - 0.035; y < L[2]; y += 2 / half)
+      if (y > L[1]) paintCell(x, y, water, 0.5 * wet, Math.sin(x * 30 - t * 3) > 0.7 ? "*" : "~");
+  }
+  for (const [at, x0] of [[4.8, -0.42], [6.4, 0.34]]) {
+    const age = t - at, L = lids(x0, 0, 0);
+    if (age <= 0 || !L) continue;
+    const length = Math.min(0.42, age * 0.1), fade = 1 - smooth((t - 9) / 1.8);
+    for (let d = 0; d <= length; d += 2 / half)
+      paintCell(x0 + 0.014 * Math.sin(d * 24), L[2] + 0.03 + d, water, (d > length - 0.04 ? 0.95 : 0.4) * fade,
+                d > length - 0.04 ? "O" : ":");
+  }
+
+  // --- brillito de ojo nuevo ---
+  const twinkle = smooth((t - 7.8) / 0.3) * (1 - smooth((t - 9) / 0.3));
+  if (twinkle > 0) for (const [x, y] of [[-0.42, -0.08], [0.46, -0.04], [0.11, -0.13]])
+    if (Math.sin(t * 11 + x * 9) > -0.2) {
+      paintCell(x, y, shine, twinkle, "*");
+      for (const side of [-1, 1]) {
+        paintCell(x + side * 2 / cols, y, shine, 0.6 * twinkle, "-");
+        paintCell(x, y + side * 4 / cols, shine, 0.6 * twinkle, "|");
+      }
+    }
+
+  if (t >= DROPS_END) { drops = null; CLEAR = 1; finishShower(now); }   // queda blanco
+  return frame;
+}
+
 // ===================== PANTALLA, CONTROLES Y BUCLE =====================
 const canvas = document.getElementById("pantalla"), ctx = canvas.getContext("2d");
 let cellW = 8, cellH = 16, cols = 0, rows = 0, shown = [], dirty = true;
@@ -1389,7 +1529,7 @@ async function prepareSound() {       // se llama al tocar INICIAR (lo exige el 
 function stopSound() { if (playing) { playing.stop(); playing = null; } }
 
 function startEye() {
-  mode = "eye"; dirty = true; SAD = 0; pokes = 0; pauseButton.hidden = false;
+  mode = "eye"; dirty = true; SAD = 0; CLEAR = 0; pokes = 0; pauseButton.hidden = false;
   stopSound(); stopRain(); shower = null;
   life = new Life(seconds()); tear = new Tear();
   setTimeout(prepareSound, 50);
@@ -1397,6 +1537,7 @@ function startEye() {
   else { const Context = window.AudioContext || window.webkitAudioContext; if (Context) audio = new Context(); }
 }
 function startHorror() {
+  CLEAR = 0;
   mode = "horror"; horrorAt = seconds(); shown = [];
   if (audio && soundBuffer) {
     stopSound();
@@ -1453,8 +1594,9 @@ window.addEventListener("keydown", e => {
   if (key === "escape") { if (!e.repeat) setPause(!paused); }
   else if (paused) return;            // en pausa, las demás teclas no hacen nada
   else if (key === "q") toMenu();
-  else if (key === "h" && ["eye", "champu", "pestana"].includes(mode)) { if (!e.repeat) startShower(); }
-  else if (key === "p" && ["eye", "champu", "pestana"].includes(mode)) { if (!e.repeat) startLash(); }
+  else if (key === "h" && ["eye", "champu", "pestana", "gotas"].includes(mode)) { if (!e.repeat) startShower(); }
+  else if (key === "p" && ["eye", "champu", "pestana", "gotas"].includes(mode)) { if (!e.repeat) startLash(); }
+  else if (key === "g" && ["eye", "champu", "pestana", "gotas"].includes(mode)) { if (!e.repeat) startDrops(); }
   else if (mode === "eye") {
     if (key === " ") { e.preventDefault(); life.blink(seconds()); }
     if (key === "l") tear.begin(seconds());
@@ -1478,6 +1620,8 @@ function loop() {
     paint(frame);
   } else if (mode === "champu") {
     paint(showerFrame(cols, rows, now, iris));
+  } else if (mode === "gotas") {
+    paint(dropsFrame(cols, rows, now, iris));
   } else if (mode === "pestana") {
     paint(lashFrame(cols, rows, now, iris));
   } else if (mode === "horror") {
